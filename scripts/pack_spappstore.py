@@ -19,6 +19,7 @@ INDEX_NAME = "spappstore.json"
 META_NAME = "build-meta.json"
 INDEX_MAX = 512 * 1024
 PKG_MAX = 400 * 1024 * 1024
+ICON_MAX = 1 << 20
 MAX_OLD = 12
 IHU_VALID = ("3.0", "3.1", "3.2")
 SKIP_NAMES = {".git", ".ds_store", "thumbs.db", "__pycache__"}
@@ -35,6 +36,32 @@ DEFAULT_SUMMARY = (
 
 def fail(msg):
     sys.exit(f"ERROR: {msg}")
+
+
+def is_valid_png(data):
+    return data[:8] == b"\x89PNG\r\n\x1a\n" and 8 < len(data) <= ICON_MAX
+
+
+def find_icon_bytes(explicit_path, app_dir, pkg_dir):
+    if explicit_path:
+        if not os.path.isfile(explicit_path):
+            fail(f"--icon file not found: {explicit_path}")
+        with open(explicit_path, "rb") as fh:
+            data = fh.read()
+        if not is_valid_png(data):
+            fail(f"--icon must be a PNG of {ICON_MAX} bytes at most: {explicit_path}")
+        return data
+    for cand in (
+        os.path.join(app_dir, "icon.png"),
+        os.path.join(pkg_dir, "tile_icon.png"),
+        os.path.join(pkg_dir, "icon.png"),
+    ):
+        if os.path.isfile(cand):
+            with open(cand, "rb") as fh:
+                data = fh.read()
+            if is_valid_png(data):
+                return data
+    return None
 
 
 def read_conf(path):
@@ -254,6 +281,22 @@ def verify_site(out_dir):
         pid = int(entry["id"], 0)
         validate_zip_bytes(raw, pid, entry["versionCode"])
 
+        if "icon" in entry:
+            icon_rel = entry["icon"]
+            if (
+                not isinstance(icon_rel, str)
+                or not icon_rel
+                or "://" in icon_rel
+                or icon_rel.startswith("/")
+                or ".." in icon_rel.split("/")
+            ):
+                fail(f"invalid icon path in index: {icon_rel!r}")
+            icon_path = os.path.join(out_dir, icon_rel)
+            if not os.path.isfile(icon_path):
+                fail(f"icon file missing: {icon_path}")
+            if not is_valid_png(open(icon_path, "rb").read()):
+                fail(f"icon file is not a valid PNG <= {ICON_MAX} bytes: {icon_path}")
+
         if "versions" in entry:
             versions = entry["versions"]
             if not isinstance(versions, list) or not versions or len(versions) > MAX_OLD:
@@ -294,6 +337,17 @@ def verify_site(out_dir):
 def write_index_html(out_dir, repo_name, entry, meta):
     esc = html.escape
     ihu_text = ", ".join(entry.get("ihu", IHU_VALID))
+    icon_rel = entry.get("icon", "")
+    favicon_tag = f'\n  <link rel="icon" type="image/png" href="{esc(icon_rel)}">' if icon_rel else ""
+    if icon_rel:
+        header_html = (
+            f'<div class="app-head">'
+            f'<img class="app-icon" src="{esc(icon_rel)}" alt="{esc(entry["name"])}" width="64" height="64">'
+            f'<div><strong>{esc(entry["name"])}</strong><div class="ver">v{esc(entry["version"])}</div></div>'
+            f'</div>'
+        )
+    else:
+        header_html = f'<strong>{esc(entry["name"])}</strong> &mdash; v{esc(entry["version"])}'
     upstream_sha = meta.get("upstream_sha", "")
     upstream_row = ""
     if upstream_sha:
@@ -315,10 +369,14 @@ def write_index_html(out_dir, repo_name, entry, meta):
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{esc(repo_name)}</title>
+  <title>{esc(repo_name)}</title>{favicon_tag}
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; max-width: 680px; margin: 48px auto; padding: 0 20px; background: #131315; color: #f2f2f5; line-height: 1.6; }}
     .card {{ background: #1f2026; border: 1px solid #30323c; border-radius: 12px; padding: 20px 24px; margin-top: 20px; }}
+    .app-head {{ display: flex; align-items: center; gap: 16px; margin-bottom: 12px; }}
+    .app-icon {{ border-radius: 14px; flex-shrink: 0; display: block; }}
+    .app-head strong {{ font-size: 1.2em; display: block; }}
+    .ver {{ color: #a9a9b6; font-size: 0.92em; }}
     code {{ background: #2a2c35; padding: 2px 6px; border-radius: 4px; font-size: 0.92em; word-break: break-all; }}
     a {{ color: #8c7cf6; }}
     dt {{ color: #a9a9b6; font-size: 0.85em; margin-top: 10px; }}
@@ -331,7 +389,7 @@ def write_index_html(out_dir, repo_name, entry, meta):
   <h1>{esc(repo_name)}</h1>
   <p>SPAppstore (Volvo Sensus Homebrew) repository.</p>
   <div class="card">
-    <strong>{esc(entry["name"])}</strong> &mdash; v{esc(entry["version"])}
+    {header_html}
     <p>{esc(entry["summary"])}</p>
     <dl>
       <dt>PackageID</dt><dd><code>{esc(entry["id"])}</code></dd>
@@ -358,6 +416,7 @@ def main():
     ap.add_argument("--app", default=".")
     ap.add_argument("--pkg", default=os.path.join("build", "pkg"))
     ap.add_argument("--out", default="site")
+    ap.add_argument("--icon", default="")
     ap.add_argument("--old-packages-dir", default="")
     ap.add_argument("--max-old", type=int, default=MAX_OLD)
     ap.add_argument("--repo-name", default="Minwe Sensus Apps")
@@ -411,6 +470,8 @@ def main():
         fail(str(exc))
     sha256 = hashlib.sha256(zip_bytes).hexdigest()
     pkg_rel = f"packages/{pid_hex}-{version_name}.zip"
+    icon_bytes = find_icon_bytes(args.icon, args.app, args.pkg)
+    icon_rel = f"images/{pid_hex}.png" if icon_bytes else ""
 
     old_items = collect_old_versions(
         args.old_packages_dir,
@@ -434,6 +495,8 @@ def main():
         "sha256": sha256,
         "ihu": ihu_list,
     }
+    if icon_rel:
+        entry["icon"] = icon_rel
     if old_items:
         entry["versions"] = [item["entry"] for item in old_items]
     check_text_limits(entry)
@@ -461,6 +524,11 @@ def main():
 
     with open(os.path.join(args.out, pkg_rel), "wb") as fh:
         fh.write(zip_bytes)
+
+    if icon_bytes:
+        os.makedirs(os.path.join(args.out, "images"), exist_ok=True)
+        with open(os.path.join(args.out, icon_rel), "wb") as fh:
+            fh.write(icon_bytes)
 
     for item in old_items:
         with open(os.path.join(args.out, item["entry"]["url"]), "wb") as fh:
