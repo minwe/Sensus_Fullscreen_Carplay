@@ -22,6 +22,11 @@ on:
         required: false
         default: ""
         type: string
+      upstream_ref:
+        description: "Optional upstream commit/tag to backfill as a non-latest Release (skips Azure SWA deploy)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -49,17 +54,35 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           FORCE_REBUILD: ${{ inputs.force_rebuild }}
           USB_VER: ${{ inputs.usb_version }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
         run: |
-          UPSTREAM_SHA=$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "refs/heads/${UPSTREAM_BRANCH}" | awk '{print $1}')
-          if [ -z "$UPSTREAM_SHA" ]; then
-            echo "Failed to resolve ${UPSTREAM_REPO}:${UPSTREAM_BRANCH}" >&2
-            exit 1
-          fi
           ICON_SHA=$(sha256sum icon.png | awk '{print $1}')
           SCRIPT_SHA=$(sha256sum scripts/pack_spappstore.py | awk '{print $1}')
-          REL_BODY=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .body 2>/dev/null || true)
+          BACKFILL=false
+          SHOULD_BUILD=false
+          DEPLOYED_UPSTREAM=""
 
-          DEPLOYED=$(REL_BODY="$REL_BODY" python3 - <<'PY'
+          if [ -n "$UPSTREAM_REF" ]; then
+            BACKFILL=true
+            if echo "$UPSTREAM_REF" | grep -Eq '^[0-9a-fA-F]{40}$'; then
+              UPSTREAM_SHA="$UPSTREAM_REF"
+            else
+              UPSTREAM_SHA=$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "$UPSTREAM_REF" | awk '{print $1}' | head -n 1)
+            fi
+            if [ -z "$UPSTREAM_SHA" ]; then
+              echo "Failed to resolve ${UPSTREAM_REPO}@${UPSTREAM_REF}" >&2
+              exit 1
+            fi
+            SHOULD_BUILD=true
+          else
+            UPSTREAM_SHA=$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "refs/heads/${UPSTREAM_BRANCH}" | awk '{print $1}')
+            if [ -z "$UPSTREAM_SHA" ]; then
+              echo "Failed to resolve ${UPSTREAM_REPO}:${UPSTREAM_BRANCH}" >&2
+              exit 1
+            fi
+            REL_BODY=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .body 2>/dev/null || true)
+
+            DEPLOYED=$(REL_BODY="$REL_BODY" python3 - <<'PY'
           import json, os, re
           body = os.environ.get("REL_BODY", "")
           m = re.search(r"<!--\s*build-meta:\s*(\{.*?\})\s*-->", body, re.S)
@@ -73,24 +96,26 @@ jobs:
           print(data.get("icon_sha256", ""))
           print(data.get("script_sha256", ""))
           PY
-          )
-          DEPLOYED_UPSTREAM=$(echo "$DEPLOYED" | sed -n '1p')
-          DEPLOYED_ICON=$(echo "$DEPLOYED" | sed -n '2p')
-          DEPLOYED_SCRIPT=$(echo "$DEPLOYED" | sed -n '3p')
+            )
+            DEPLOYED_UPSTREAM=$(echo "$DEPLOYED" | sed -n '1p')
+            DEPLOYED_ICON=$(echo "$DEPLOYED" | sed -n '2p')
+            DEPLOYED_SCRIPT=$(echo "$DEPLOYED" | sed -n '3p')
 
+            if [ "$EVENT_NAME" != "schedule" ] && { [ "$EVENT_NAME" = "push" ] || [ "$FORCE_REBUILD" = "true" ] || [ -n "$USB_VER" ]; }; then
+              SHOULD_BUILD=true
+            elif [ "$UPSTREAM_SHA" != "$DEPLOYED_UPSTREAM" ] || [ "$ICON_SHA" != "$DEPLOYED_ICON" ] || [ "$SCRIPT_SHA" != "$DEPLOYED_SCRIPT" ]; then
+              SHOULD_BUILD=true
+            fi
+          fi
+
+          echo "backfill=$BACKFILL" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
           echo "icon_sha256=$ICON_SHA" >> "$GITHUB_OUTPUT"
           echo "script_sha256=$SCRIPT_SHA" >> "$GITHUB_OUTPUT"
-
-          SHOULD_BUILD=false
-          if [ "$EVENT_NAME" != "schedule" ] && { [ "$EVENT_NAME" = "push" ] || [ "$FORCE_REBUILD" = "true" ] || [ -n "$USB_VER" ]; }; then
-            SHOULD_BUILD=true
-          elif [ "$UPSTREAM_SHA" != "$DEPLOYED_UPSTREAM" ] || [ "$ICON_SHA" != "$DEPLOYED_ICON" ] || [ "$SCRIPT_SHA" != "$DEPLOYED_SCRIPT" ]; then
-            SHOULD_BUILD=true
-          fi
-
           echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
-          if [ "$SHOULD_BUILD" = "false" ]; then
+          if [ "$BACKFILL" = "true" ]; then
+            echo "Backfill build for upstream ${UPSTREAM_SHA:0:7} (Azure SWA deploy skipped)"
+          elif [ "$SHOULD_BUILD" = "false" ]; then
             echo "::notice::Up to date (upstream ${UPSTREAM_SHA:0:7}, icon and packer unchanged). Skipping build and deploy."
           else
             echo "Building upstream ${UPSTREAM_SHA:0:7} (deployed: ${DEPLOYED_UPSTREAM:0:7})"
@@ -182,7 +207,7 @@ jobs:
           echo "part=$PART" >> "$GITHUB_OUTPUT"
 
       - name: Fetch previous release packages
-        if: steps.check.outputs.should_build == 'true'
+        if: steps.check.outputs.should_build == 'true' && steps.check.outputs.backfill != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -241,7 +266,7 @@ jobs:
 
       - name: Check Azure Static Web Apps token
         id: swa
-        if: steps.check.outputs.should_build == 'true'
+        if: steps.check.outputs.should_build == 'true' && steps.check.outputs.backfill != 'true'
         env:
           SWA_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
         run: |
@@ -253,7 +278,7 @@ jobs:
           fi
 
       - name: Deploy to Azure Static Web Apps
-        if: steps.check.outputs.should_build == 'true' && steps.swa.outputs.configured == 'true'
+        if: steps.check.outputs.should_build == 'true' && steps.check.outputs.backfill != 'true' && steps.swa.outputs.configured == 'true'
         uses: Azure/static-web-apps-deploy@v1
         with:
           azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
@@ -267,6 +292,7 @@ jobs:
         if: steps.check.outputs.should_build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          BACKFILL: ${{ steps.check.outputs.backfill }}
           UPSTREAM_SHA: ${{ steps.check.outputs.upstream_sha }}
           ICON_SHA: ${{ steps.check.outputs.icon_sha256 }}
           SCRIPT_SHA: ${{ steps.check.outputs.script_sha256 }}
@@ -298,7 +324,13 @@ jobs:
           VBF_NAME=$(basename "$VBF_FILE")
           VBF_SHA=$(sha256sum "$VBF_FILE" | awk '{print $1}')
 
-          META_COMMENT=$(python3 - <<'PY'
+          if [ "$BACKFILL" = "true" ]; then
+            INTRO="Backfill overlay build of **CarPlay Full v${VERSION}** (\`versionCode: ${VERSION_CODE}\`) with the custom purple \`#6A58EA\` icon (archived for Homebrew version rollback)."
+            META_COMMENT=""
+            LATEST_FLAG="--latest=false"
+          else
+            INTRO="Automated overlay build of **CarPlay Full v${VERSION}** (\`versionCode: ${VERSION_CODE}\`) with the custom purple \`#6A58EA\` icon."
+            META_COMMENT=$(python3 - <<'PY'
           import json, os
           meta = {
               "upstream_sha": os.environ["UPSTREAM_SHA"],
@@ -307,13 +339,15 @@ jobs:
           }
           print("<!-- build-meta: " + json.dumps(meta, separators=(",", ":")) + " -->")
           PY
-          )
+            )
+            LATEST_FLAG="--latest"
+          fi
 
           TAG="v${VERSION}"
           TITLE="CarPlay Full v${VERSION} (Custom Icon)"
 
           cat > /tmp/release-notes.md <<EOF
-          Automated overlay build of **CarPlay Full v${VERSION}** (\`versionCode: ${VERSION_CODE}\`) with the custom purple \`#6A58EA\` icon.
+          ${INTRO}
 
           - **Upstream commit:** [${UPSTREAM_REPO}@${UPSTREAM_SHA:0:7}](https://github.com/${UPSTREAM_REPO}/commit/${UPSTREAM_SHA})
           - **USB VBF:** part \`${VBF_PART}\`, \`sw_version\` \`${VBF_VER}\`
@@ -335,5 +369,5 @@ jobs:
             gh release upload "$TAG" "$ZIP_FILE" "$VBF_FILE" -R "$GITHUB_REPOSITORY" --clobber
           else
             echo "Creating new release $TAG"
-            gh release create "$TAG" "$ZIP_FILE" "$VBF_FILE" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TITLE" --notes-file /tmp/release-notes.md --latest
+            gh release create "$TAG" "$ZIP_FILE" "$VBF_FILE" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TITLE" --notes-file /tmp/release-notes.md "$LATEST_FLAG"
           fi
