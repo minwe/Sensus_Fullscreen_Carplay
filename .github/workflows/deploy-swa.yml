@@ -1,0 +1,311 @@
+name: Deploy Homebrew Repo (Azure SWA)
+
+on:
+  push:
+    branches: [swa-homebrew]
+  schedule:
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Force rebuild and deploy even if upstream and icon are unchanged"
+        required: false
+        default: true
+        type: boolean
+      usb_version:
+        description: "Optional 2 uppercase letters (e.g. FB) to also build a USB .vbf artifact"
+        required: false
+        default: ""
+        type: string
+      usb_part:
+        description: "Optional 8-digit VBF part number (defaults to 31667039)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deploy-swa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      UPSTREAM_REPO: nis057489/Sensus_Fullscreen_Carplay
+      UPSTREAM_BRANCH: main
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Check upstream and custom icon changes
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+          USB_VER: ${{ inputs.usb_version }}
+        run: |
+          UPSTREAM_SHA=$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "refs/heads/${UPSTREAM_BRANCH}" | awk '{print $1}')
+          if [ -z "$UPSTREAM_SHA" ]; then
+            echo "Failed to resolve ${UPSTREAM_REPO}:${UPSTREAM_BRANCH}" >&2
+            exit 1
+          fi
+          ICON_SHA=$(sha256sum icon.png | awk '{print $1}')
+          SCRIPT_SHA=$(sha256sum scripts/pack_spappstore.py | awk '{print $1}')
+          REL_BODY=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .body 2>/dev/null || true)
+
+          DEPLOYED=$(REL_BODY="$REL_BODY" python3 - <<'PY'
+          import json, os, re
+          body = os.environ.get("REL_BODY", "")
+          m = re.search(r"<!--\s*build-meta:\s*(\{.*?\})\s*-->", body, re.S)
+          try:
+              data = json.loads(m.group(1)) if m else {}
+              if not isinstance(data, dict):
+                  data = {}
+          except Exception:
+              data = {}
+          print(data.get("upstream_sha", ""))
+          print(data.get("icon_sha256", ""))
+          print(data.get("script_sha256", ""))
+          PY
+          )
+          DEPLOYED_UPSTREAM=$(echo "$DEPLOYED" | sed -n '1p')
+          DEPLOYED_ICON=$(echo "$DEPLOYED" | sed -n '2p')
+          DEPLOYED_SCRIPT=$(echo "$DEPLOYED" | sed -n '3p')
+
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "icon_sha256=$ICON_SHA" >> "$GITHUB_OUTPUT"
+          echo "script_sha256=$SCRIPT_SHA" >> "$GITHUB_OUTPUT"
+
+          SHOULD_BUILD=false
+          if [ "$EVENT_NAME" != "schedule" ] && { [ "$EVENT_NAME" = "push" ] || [ "$FORCE_REBUILD" = "true" ] || [ -n "$USB_VER" ]; }; then
+            SHOULD_BUILD=true
+          elif [ "$UPSTREAM_SHA" != "$DEPLOYED_UPSTREAM" ] || [ "$ICON_SHA" != "$DEPLOYED_ICON" ] || [ "$SCRIPT_SHA" != "$DEPLOYED_SCRIPT" ]; then
+            SHOULD_BUILD=true
+          fi
+
+          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+          if [ "$SHOULD_BUILD" = "false" ]; then
+            echo "::notice::Up to date (upstream ${UPSTREAM_SHA:0:7}, icon and packer unchanged). Skipping build and deploy."
+          else
+            echo "Building upstream ${UPSTREAM_SHA:0:7} (deployed: ${DEPLOYED_UPSTREAM:0:7})"
+          fi
+
+      - name: Checkout upstream CarPlay Full
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: nis057489/Sensus_Fullscreen_Carplay
+          ref: ${{ steps.check.outputs.upstream_sha }}
+          path: upstream
+          submodules: true
+
+      - name: Overlay custom icon
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          cp icon.png upstream/icon.png
+          cmp -s icon.png upstream/icon.png
+
+      - uses: actions/setup-python@v5
+        if: steps.check.outputs.should_build == 'true'
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@v4
+        if: steps.check.outputs.should_build == 'true'
+        with:
+          path: ~/.cache/pip
+          key: pip-swa-${{ hashFiles('.github/workflows/deploy-swa.yml', 'upstream/.github/workflows/tests.yml') }}
+          restore-keys: pip-swa-
+
+      - uses: actions/cache@v4
+        if: steps.check.outputs.should_build == 'true'
+        with:
+          path: ~/.cache/zig
+          key: zig-0.17.1-${{ hashFiles('upstream/carplay-core/build.py', 'upstream/carplay-core/core/**', 'upstream/carplay-core/h264/**', 'upstream/carplay-core/example/**', 'upstream/carplay-core/ihu/**', 'upstream/carplay-core/third_party/**') }}
+          restore-keys: zig-0.17.1-
+
+      - name: Install build dependencies
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          ZIG_SPEC=$(grep -Eo 'ziglang==[0-9]+\.[0-9]+\.[0-9]+' upstream/.github/workflows/tests.yml | head -n 1 || true)
+          if [ -z "$ZIG_SPEC" ]; then
+            ZIG_SPEC="ziglang==0.17.1"
+          fi
+          echo "Installing $ZIG_SPEC pillow"
+          pip install "$ZIG_SPEC" pillow
+
+      - name: Build CarPlay Full
+        if: steps.check.outputs.should_build == 'true'
+        run: python upstream/carplay-core/build.py --app upstream
+
+      - name: Build USB VBF
+        id: vbf
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          USB_VER: ${{ inputs.usb_version }}
+          USB_PART: ${{ inputs.usb_part }}
+        run: |
+          if [ -z "$USB_VER" ]; then
+            USB_VER=$(python3 - <<'PY'
+          import re
+          text = open("upstream/app.conf", encoding="utf-8").read()
+          m = re.search(r"^[ \t]*Version[ \t]*=[ \t]*(\d+)", text, re.M)
+          if not m:
+              raise SystemExit("Version not found in upstream/app.conf")
+          code = int(m.group(1))
+          print(chr(65 + (code // 26) % 26) + chr(65 + code % 26))
+          PY
+          )
+          fi
+          if ! echo "$USB_VER" | grep -Eq '^[A-Z]{2}$'; then
+            echo "usb_version must be exactly 2 uppercase letters (got: $USB_VER)" >&2
+            exit 1
+          fi
+          PART="${USB_PART:-31667039}"
+          if ! echo "$PART" | grep -Eq '^[0-9]{8}$'; then
+            echo "usb_part must be exactly 8 digits (got: $PART)" >&2
+            exit 1
+          fi
+          echo "Building USB VBF: sw_version=$USB_VER, part=$PART"
+          if [ -n "$USB_PART" ]; then
+            python upstream/carplay-core/build.py --app upstream usb "$USB_VER" "$USB_PART"
+          else
+            python upstream/carplay-core/build.py --app upstream usb "$USB_VER"
+          fi
+          echo "sw_version=$USB_VER" >> "$GITHUB_OUTPUT"
+          echo "part=$PART" >> "$GITHUB_OUTPUT"
+
+      - name: Pack SPAppstore static site
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          python scripts/pack_spappstore.py \
+            --app upstream \
+            --pkg upstream/build/pkg \
+            --out site \
+            --upstream-repo "$UPSTREAM_REPO" \
+            --upstream-sha "${{ steps.check.outputs.upstream_sha }}" \
+            --icon-sha256 "${{ steps.check.outputs.icon_sha256 }}" \
+            --script-sha256 "${{ steps.check.outputs.script_sha256 }}"
+
+      - name: Upload Homebrew site artifact
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spappstore-site
+          path: site
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload USB VBF artifact
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: usb-vbf
+          path: upstream/build/usb/*.vbf
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Check Azure Static Web Apps token
+        id: swa
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          SWA_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+        run: |
+          if [ -n "$SWA_TOKEN" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::AZURE_STATIC_WEB_APPS_API_TOKEN secret is not set; skipping Azure Static Web Apps deploy. Add it under Settings -> Secrets and variables -> Actions, then re-run this workflow."
+          fi
+
+      - name: Deploy to Azure Static Web Apps
+        if: steps.check.outputs.should_build == 'true' && steps.swa.outputs.configured == 'true'
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          action: "upload"
+          app_location: "site"
+          output_location: ""
+          skip_app_build: true
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ steps.check.outputs.upstream_sha }}
+          ICON_SHA: ${{ steps.check.outputs.icon_sha256 }}
+          SCRIPT_SHA: ${{ steps.check.outputs.script_sha256 }}
+          VBF_VER: ${{ steps.vbf.outputs.sw_version }}
+          VBF_PART: ${{ steps.vbf.outputs.part }}
+        run: |
+          INFO=$(python3 - <<'PY'
+          import json
+          data = json.load(open("site/spappstore.json", encoding="utf-8"))
+          app = data["apps"][0]
+          print(app["version"])
+          print(app["versionCode"])
+          print(app["url"])
+          print(app["sha256"])
+          PY
+          )
+          VERSION=$(echo "$INFO" | sed -n '1p')
+          VERSION_CODE=$(echo "$INFO" | sed -n '2p')
+          ZIP_REL=$(echo "$INFO" | sed -n '3p')
+          ZIP_SHA=$(echo "$INFO" | sed -n '4p')
+          ZIP_FILE="site/${ZIP_REL}"
+          ZIP_NAME=$(basename "$ZIP_FILE")
+
+          VBF_FILE=$(ls upstream/build/usb/*.vbf | head -n 1)
+          if [ -z "$VBF_FILE" ] || [ ! -f "$VBF_FILE" ]; then
+            echo "Built VBF file not found under upstream/build/usb/" >&2
+            exit 1
+          fi
+          VBF_NAME=$(basename "$VBF_FILE")
+          VBF_SHA=$(sha256sum "$VBF_FILE" | awk '{print $1}')
+
+          META_COMMENT=$(python3 - <<'PY'
+          import json, os
+          meta = {
+              "upstream_sha": os.environ["UPSTREAM_SHA"],
+              "icon_sha256": os.environ["ICON_SHA"],
+              "script_sha256": os.environ["SCRIPT_SHA"],
+          }
+          print("<!-- build-meta: " + json.dumps(meta, separators=(",", ":")) + " -->")
+          PY
+          )
+
+          TAG="v${VERSION}"
+          TITLE="CarPlay Full v${VERSION} (Custom Icon)"
+
+          cat > /tmp/release-notes.md <<EOF
+          Automated overlay build of **CarPlay Full v${VERSION}** (\`versionCode: ${VERSION_CODE}\`) with the custom purple \`#6A58EA\` icon.
+
+          - **Upstream commit:** [${UPSTREAM_REPO}@${UPSTREAM_SHA:0:7}](https://github.com/${UPSTREAM_REPO}/commit/${UPSTREAM_SHA})
+          - **USB VBF:** part \`${VBF_PART}\`, \`sw_version\` \`${VBF_VER}\`
+            > If the head unit says *"a newer version is installed"*, re-run the workflow manually with higher \`usb_version\` letters, or install via Homebrew (**Repositories → Install from USB**).
+
+          ### Checksums (SHA-256)
+
+          | File | SHA-256 |
+          |---|---|
+          | \`${ZIP_NAME}\` | \`${ZIP_SHA}\` |
+          | \`${VBF_NAME}\` | \`${VBF_SHA}\` |
+
+          ${META_COMMENT}
+          EOF
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Updating existing release $TAG"
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --title "$TITLE" --notes-file /tmp/release-notes.md
+            gh release upload "$TAG" "$ZIP_FILE" "$VBF_FILE" -R "$GITHUB_REPOSITORY" --clobber
+          else
+            echo "Creating new release $TAG"
+            gh release create "$TAG" "$ZIP_FILE" "$VBF_FILE" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TITLE" --notes-file /tmp/release-notes.md --latest
+          fi
