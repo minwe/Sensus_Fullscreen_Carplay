@@ -181,6 +181,33 @@ jobs:
           echo "sw_version=$USB_VER" >> "$GITHUB_OUTPUT"
           echo "part=$PART" >> "$GITHUB_OUTPUT"
 
+      - name: Fetch previous release packages
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rm -rf old_packages
+          mkdir -p old_packages
+          idx=0
+          count=0
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            idx=$((idx + 1))
+            dir=$(printf "old_packages/%03d" "$idx")
+            mkdir -p "$dir"
+            if gh release download "$tag" -R "$GITHUB_REPOSITORY" --pattern '0x*.zip' --dir "$dir" --skip-existing 2>/dev/null; then
+              added=$(find "$dir" -maxdepth 1 -type f -name '*.zip' | wc -l)
+              count=$((count + added))
+              echo "Fetched ${added} package(s) from release ${tag}"
+            else
+              rmdir "$dir" 2>/dev/null || true
+            fi
+            if [ "$count" -ge 15 ]; then
+              break
+            fi
+          done < <(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --limit 30 --json tagName --jq '.[].tagName' 2>/dev/null || true)
+          echo "Total candidate release packages downloaded: ${count}"
+
       - name: Pack SPAppstore static site
         if: steps.check.outputs.should_build == 'true'
         run: |
@@ -188,6 +215,7 @@ jobs:
             --app upstream \
             --pkg upstream/build/pkg \
             --out site \
+            --old-packages-dir old_packages \
             --upstream-repo "$UPSTREAM_REPO" \
             --upstream-sha "${{ steps.check.outputs.upstream_sha }}" \
             --icon-sha256 "${{ steps.check.outputs.icon_sha256 }}" \
